@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=osu!
+Comment=打开图形版 osu!lazer
+Exec=/app/launch-osu-desktop.sh
+Icon=applications-games
+Terminal=false
+StartupNotify=true

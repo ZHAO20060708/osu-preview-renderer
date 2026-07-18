@@ -1,0 +1,12 @@
+gui/node_modules/
+osu-data/
+custom-skins/
+*.osk
+*.osz
+*.mp4
+*.realm*
+*.db
+*.log
+__pycache__/
+*.py[cod]
+.env

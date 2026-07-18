@@ -1,0 +1,12 @@
+services:
+  osu-previewer:
+    image: ghcr.io/zhao20060708/osu-preview-renderer:latest
+    container_name: osu-previewer
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3000:3000"
+      - "127.0.0.1:6080:6080"
+    volumes:
+      - ./data/osu:/root/.local/share/osu-development:Z
+      - ./data/beatmaps:/root/.local/share/osu/Downloads:Z
+      - ./custom-skins:/custom-skins:ro,Z

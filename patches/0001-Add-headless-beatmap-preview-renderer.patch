@@ -1,0 +1,1077 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ZHAO20060708 <ZHAO20060708@users.noreply.github.com>
+Date: Sat, 18 Jul 2026 20:48:59 +0800
+Subject: [PATCH] Add headless beatmap preview renderer
+
+---
+ osu.Desktop/BeatmapRenderGame.cs | 605 +++++++++++++++++++++++++++++++
+ osu.Desktop/OsuGameDesktop.cs    |   3 +-
+ osu.Desktop/Program.cs           |  92 +++++
+ record_headless.sh               | 313 ++++++++++++++++
+ 4 files changed, 1012 insertions(+), 1 deletion(-)
+ create mode 100644 osu.Desktop/BeatmapRenderGame.cs
+ create mode 100755 record_headless.sh
+
+diff --git a/osu.Desktop/BeatmapRenderGame.cs b/osu.Desktop/BeatmapRenderGame.cs
+new file mode 100644
+index 0000000000..08744093a2
+--- /dev/null
++++ b/osu.Desktop/BeatmapRenderGame.cs
+@@ -0,0 +1,605 @@
++using System;
++using System.Collections.Generic;
++using System.Linq;
++using osu.Framework.Allocation;
++using osu.Framework.Graphics;
++using osu.Framework.Screens;
++using osu.Framework.Extensions;
++using osu.Game;
++using osu.Game.Screens.Play;
++using osu.Game.Rulesets.Mania;
++using osu.Game.Rulesets;
++using osu.Game.Rulesets.Mods;
++using osu.Game.Beatmaps;
++using osu.Game.Skinning;
++using osu.Framework.Logging;
++using System.IO;
++using System.Globalization;
++using SixLabors.ImageSharp;
++using System.Threading;
++using osu.Game.Utils;
++
++namespace osu.Desktop
++{
++    internal partial class BeatmapRenderGame : OsuGameDesktop
++    {
++        private partial class RenderPlayerLoader : PlayerLoader
++        {
++            public RenderPlayerLoader(System.Func<Player> createPlayer) : base(createPlayer) { }
++            protected override double PlayerPushDelay => 0;
++        }
++
++        private readonly string beatmapFile;
++        private readonly string difficultyName;
++        private readonly string skinName;
++        private readonly string renderMods;
++        private readonly int renderRuleset;
++        private readonly double renderSpeed;
++        private readonly int renderDifficultyIndex;
++        private readonly double renderClipStart;
++        private readonly double renderClipDuration;
++        private readonly bool inspectDifficulties;
++        private readonly bool listBeatmaps;
++
++        // The headless NVIDIA X server has a NULL output, so VSync has no real
++        // refresh source and does not limit rendering. Cap both framework loops
++        // explicitly to avoid wasting GPU/CPU on frames ffmpeg will never record.
++        private const double maximumRenderFramesPerSecond = 60;
++        private const string recorderReadyFile = "/tmp/osu-recorder-ready";
++
++        private const string customSkinsDirectory = "/custom-skins";
++        private const string customSkinMarkerDirectory = "/root/.local/share/osu-development/preview-skin-imports";
++
++        public BeatmapRenderGame(string beatmapFile, string difficultyName, string skinName, string renderMods, int renderRuleset, double renderSpeed, int renderDifficultyIndex, double renderClipStart, double renderClipDuration, bool inspectDifficulties, bool listBeatmaps) : base(Array.Empty<string>())
++        {
++            this.beatmapFile = beatmapFile;
++            this.difficultyName = difficultyName;
++            this.skinName = skinName;
++            this.renderMods = renderMods;
++            this.renderRuleset = renderRuleset;
++            this.renderSpeed = renderSpeed;
++            this.renderDifficultyIndex = renderDifficultyIndex;
++            this.renderClipStart = Math.Max(0, renderClipStart);
++            this.renderClipDuration = Math.Max(0, renderClipDuration);
++            this.inspectDifficulties = inspectDifficulties;
++            this.listBeatmaps = listBeatmaps;
++        }
++
++        private WorkingBeatmap? targetBeatmap;
++        private BeatmapSetInfo? targetBeatmapSet;
++        private bool waitingForRecorderMessageWritten;
++
++        protected override void LoadComplete()
++        {
++            base.LoadComplete();
++
++            LocalConfig.SetValue(osu.Game.Configuration.OsuSetting.ShowFirstRunSetup, false);
++
++            var frameworkConfig = Dependencies.Get<osu.Framework.Configuration.FrameworkConfigManager>();
++            frameworkConfig?.SetValue(osu.Framework.Configuration.FrameworkSetting.WindowMode, osu.Framework.Configuration.WindowMode.Windowed);
++            frameworkConfig?.SetValue(osu.Framework.Configuration.FrameworkSetting.WindowedSize, new System.Drawing.Size(1920, 1080));
++            frameworkConfig?.SetValue(osu.Framework.Configuration.FrameworkSetting.FrameSync, osu.Framework.Configuration.FrameSync.Unlimited);
++            Host.UpdateThread.ActiveHz = maximumRenderFramesPerSecond;
++            Host.DrawThread.ActiveHz = maximumRenderFramesPerSecond;
++            Console.WriteLine($"RENDER_FRAME_LIMIT: update={Host.UpdateThread.ActiveHz:0} draw={Host.DrawThread.ActiveHz:0}");
++
++            if (this.listBeatmaps && string.IsNullOrEmpty(beatmapFile))
++            {
++                var sets = BeatmapManager.GetAllUsableBeatmapSets();
++                var beatmaps = sets.Select(s => new
++                {
++                    Title = s.Metadata.Title,
++                    Artist = s.Metadata.Artist,
++                    Difficulties = s.Beatmaps.Select(b => b.DifficultyName).ToArray()
++                }).ToArray();
++
++                var skinManager = Dependencies.Get<osu.Game.Skinning.SkinManager>();
++                var skins = skinManager.GetAllUsableSkins().Select(s => s.Value.Name).ToArray();
++
++                var result = new { Beatmaps = beatmaps, Skins = skins };
++
++                System.Console.WriteLine("BEATMAPS_JSON_START");
++                System.Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(result));
++                System.Console.WriteLine("BEATMAPS_JSON_END");
++                Host.Exit();
++                return;
++            }
++
++            if (!string.IsNullOrEmpty(beatmapFile))
++            {
++                if (File.Exists(beatmapFile))
++                {
++                    // ImportTask consumes its input file. Import a disposable copy so
++                    // the plugin's downloaded archive remains available as a cache for
++                    // subsequent renders.
++                    string importExtension = Path.GetExtension(beatmapFile);
++                    string importPath = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}{importExtension}");
++                    BeatmapSetInfo? beatmapSet;
++
++                    try
++                    {
++                        File.Copy(beatmapFile, importPath, true);
++                        var imported = BeatmapManager.Import(new osu.Game.Database.ImportTask(importPath)).GetResultSafely();
++                        beatmapSet = imported?.Value;
++                    }
++                    finally
++                    {
++                        if (File.Exists(importPath))
++                            File.Delete(importPath);
++                    }
++
++                    // Importing an archive that already exists may return null. Resolve
++                    // the persisted set from the numeric archive name or difficulty.
++                    if (beatmapSet == null)
++                    {
++                        string archiveStem = Path.GetFileNameWithoutExtension(beatmapFile);
++                        string possibleSetId = archiveStem.Split('.')[0];
++                        var allSets = BeatmapManager.GetAllUsableBeatmapSets();
++
++                        if (int.TryParse(possibleSetId, out int setId))
++                            beatmapSet = allSets.FirstOrDefault(set => set.OnlineID == setId);
++
++                        if (beatmapSet == null && !string.IsNullOrEmpty(difficultyName))
++                        {
++                            beatmapSet = allSets.FirstOrDefault(set => set.Beatmaps.Any(beatmap =>
++                                beatmap.DifficultyName.Contains(difficultyName, StringComparison.OrdinalIgnoreCase)));
++                        }
++                    }
++
++                    var beatmapInfo = selectBeatmapInfo(beatmapSet);
++                    targetBeatmapSet = beatmapSet;
++                    if (beatmapInfo != null)
++                    {
++                        targetBeatmap = BeatmapManager.GetWorkingBeatmap(beatmapInfo);
++                        Console.WriteLine($"RENDER_BEATMAP: {beatmapInfo.Metadata.Artist} - {beatmapInfo.Metadata.Title} [{beatmapInfo.DifficultyName}]; set={beatmapInfo.BeatmapSet?.OnlineID}; id={beatmapInfo.OnlineID}");
++                    }
++                }
++                else
++                {
++                    // If the file doesn't exist, it might have been imported already. Try searching by filename.
++                    string searchName = System.IO.Path.GetFileNameWithoutExtension(beatmapFile);
++                    var existing = BeatmapManager.GetAllUsableBeatmapSets()
++                        .FirstOrDefault(b =>
++                            (b.Metadata.Title != null && (b.Metadata.Title.Contains(searchName, System.StringComparison.OrdinalIgnoreCase) || searchName.Contains(b.Metadata.Title, System.StringComparison.OrdinalIgnoreCase))) ||
++                            (b.Metadata.Artist != null && (b.Metadata.Artist.Contains(searchName, System.StringComparison.OrdinalIgnoreCase) || searchName.Contains(b.Metadata.Artist, System.StringComparison.OrdinalIgnoreCase)))
++                        );
++
++                    if (existing != null)
++                    {
++                        targetBeatmapSet = existing;
++                        var diffInfo = selectBeatmapInfo(existing);
++                        targetBeatmap = BeatmapManager.GetWorkingBeatmap(diffInfo);
++                    }
++                }
++            }
++
++            if (targetBeatmap == null)
++            {
++                var fallbackInfo = BeatmapManager.GetAllUsableBeatmapSets().FirstOrDefault()?.Beatmaps.FirstOrDefault();
++                if (fallbackInfo != null)
++                {
++                    targetBeatmap = BeatmapManager.GetWorkingBeatmap(fallbackInfo);
++                }
++            }
++
++            if (inspectDifficulties)
++            {
++                emitDifficultyInspection(targetBeatmapSet ?? targetBeatmap?.BeatmapInfo.BeatmapSet);
++                Host.Exit();
++                return;
++            }
++
++            selectRenderSkin();
++        }
++
++        private void emitDifficultyInspection(BeatmapSetInfo? beatmapSet)
++        {
++            if (beatmapSet == null)
++                throw new InvalidOperationException("Unable to inspect difficulties: beatmap set was not resolved.");
++
++            var entries = beatmapSet.Beatmaps.Select(beatmapInfo =>
++            {
++                var working = BeatmapManager.GetWorkingBeatmap(beatmapInfo);
++                var playable = working.GetPlayableBeatmap(beatmapInfo.Ruleset);
++                double stars = getStarRating(beatmapInfo);
++                double length = Math.Max(beatmapInfo.Length, playable.GetLastObjectTime());
++                return new
++                {
++                    Name = beatmapInfo.DifficultyName,
++                    Stars = stars,
++                    Ruleset = beatmapInfo.Ruleset.OnlineID,
++                    Keys = beatmapInfo.Ruleset.OnlineID == 3 ? (int)Math.Round(beatmapInfo.Difficulty.CircleSize) : 0,
++                    LengthSeconds = length / 1000,
++                    BPM = beatmapInfo.BPM,
++                    ChorusStartSeconds = getDensestWindowStart(playable, 30_000) / 1000,
++                };
++            }).OrderBy(entry => entry.Stars).ThenBy(entry => entry.Name, StringComparer.OrdinalIgnoreCase).ToArray();
++
++            Console.WriteLine("DIFFICULTIES_JSON_START");
++            Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(entries));
++            Console.WriteLine("DIFFICULTIES_JSON_END");
++        }
++
++        private static double getDensestWindowStart(IBeatmap beatmap, double windowLength)
++        {
++            double[] times = beatmap.HitObjects.Select(hitObject => hitObject.StartTime).OrderBy(time => time).ToArray();
++            if (times.Length == 0) return 0;
++
++            int left = 0;
++            int bestLeft = 0;
++            int bestCount = 0;
++            for (int right = 0; right < times.Length; right++)
++            {
++                while (times[right] - times[left] > windowLength) left++;
++                int count = right - left + 1;
++                if (count > bestCount)
++                {
++                    bestCount = count;
++                    bestLeft = left;
++                }
++            }
++
++            double maximumStart = Math.Max(0, beatmap.GetLastObjectTime() - windowLength);
++            return Math.Clamp(times[bestLeft] - 2000, 0, maximumStart);
++        }
++
++        private BeatmapInfo? selectBeatmapInfo(BeatmapSetInfo? beatmapSet)
++        {
++            if (beatmapSet == null) return null;
++            if (renderDifficultyIndex > 0)
++            {
++                var ordered = beatmapSet.Beatmaps
++                    .Select(beatmap => new { Beatmap = beatmap, Stars = getStarRating(beatmap) })
++                    .OrderBy(entry => entry.Stars)
++                    .ThenBy(entry => entry.Beatmap.DifficultyName, StringComparer.OrdinalIgnoreCase)
++                    .ToArray();
++                if (renderDifficultyIndex > ordered.Length)
++                    throw new ArgumentException($"Difficulty index {renderDifficultyIndex} is out of range (1-{ordered.Length}).");
++                Console.WriteLine($"RENDER_DIFFICULTY_INDEX: {renderDifficultyIndex}/{ordered.Length}; {ordered[renderDifficultyIndex - 1].Stars:0.00}★ {ordered[renderDifficultyIndex - 1].Beatmap.DifficultyName}");
++                return ordered[renderDifficultyIndex - 1].Beatmap;
++            }
++            if (!string.IsNullOrEmpty(difficultyName))
++                return beatmapSet.Beatmaps.FirstOrDefault(b => b.DifficultyName.Contains(difficultyName, StringComparison.OrdinalIgnoreCase)) ?? beatmapSet.Beatmaps.FirstOrDefault();
++            return beatmapSet.Beatmaps.FirstOrDefault();
++        }
++
++        private double getStarRating(BeatmapInfo beatmap)
++        {
++            if (beatmap.StarRating >= 0)
++                return beatmap.StarRating;
++
++            try
++            {
++                var ruleset = RulesetStore.GetRuleset(beatmap.Ruleset.OnlineID)?.CreateInstance();
++                if (ruleset != null)
++                    return ruleset.CreateDifficultyCalculator(BeatmapManager.GetWorkingBeatmap(beatmap)).Calculate().StarRating;
++            }
++            catch (Exception ex)
++            {
++                Console.WriteLine($"Failed to calculate star rating for {beatmap.DifficultyName}: {ex.Message}");
++            }
++
++            return double.MaxValue;
++        }
++
++        private void selectRenderSkin()
++        {
++            // An explicitly requested skin may already exist in the persistent lazer
++            // database. Avoid touching mounted archives in that common case.
++            if (!string.IsNullOrWhiteSpace(skinName) && trySelectSkin(skinName))
++            {
++                Console.WriteLine($"RENDER_SKIN: explicit {SkinManager.CurrentSkinInfo.Value.Value.Name}");
++                return;
++            }
++
++            if (!string.IsNullOrWhiteSpace(skinName))
++            {
++                importMountedSkins();
++                if (trySelectSkin(skinName))
++                {
++                    Console.WriteLine($"RENDER_SKIN: mounted {SkinManager.CurrentSkinInfo.Value.Value.Name}");
++                    return;
++                }
++
++                Console.WriteLine($"Requested skin was unavailable: {skinName}; falling back to Argon.");
++            }
++
++            Guid argonId = ArgonSkin.CreateInfo().ID;
++            var argon = SkinManager.GetAllUsableSkins().FirstOrDefault(s => s.Value.ID == argonId);
++            if (argon != null)
++            {
++                SkinManager.CurrentSkinInfo.Value = argon;
++                Console.WriteLine($"RENDER_SKIN: default {argon.Value.Name}; ruleset={renderRuleset}");
++                return;
++            }
++
++            // Argon is built into lazer, so this is only a defensive fallback for an
++            // unexpected upstream change or a damaged installation.
++            Guid trianglesId = TrianglesSkin.CreateInfo().ID;
++            var triangles = SkinManager.GetAllUsableSkins().FirstOrDefault(s => s.Value.ID == trianglesId);
++            if (triangles != null)
++            {
++                SkinManager.CurrentSkinInfo.Value = triangles;
++                Console.WriteLine($"RENDER_SKIN: emergency fallback {triangles.Value.Name}");
++            }
++        }
++
++        private bool trySelectSkin(string partialName)
++        {
++            var skin = SkinManager.GetAllUsableSkins().FirstOrDefault(s =>
++                s.Value.Name.Contains(partialName, StringComparison.OrdinalIgnoreCase));
++
++            if (skin == null)
++                return false;
++
++            SkinManager.CurrentSkinInfo.Value = skin;
++            return true;
++        }
++
++        private void importMountedSkins()
++        {
++            if (!Directory.Exists(customSkinsDirectory))
++            {
++                Console.WriteLine($"Custom skin directory is not mounted: {customSkinsDirectory}");
++                return;
++            }
++
++            foreach (string archivePath in Directory.EnumerateFiles(customSkinsDirectory, "*.osk", SearchOption.TopDirectoryOnly))
++            {
++                try
++                {
++                    Directory.CreateDirectory(customSkinMarkerDirectory);
++                    string archiveHash;
++                    using (FileStream archiveStream = File.OpenRead(archivePath))
++                        archiveHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(archiveStream)).ToLowerInvariant();
++
++                    string markerPath = Path.Combine(customSkinMarkerDirectory, $"{archiveHash}.done");
++                    if (File.Exists(markerPath))
++                    {
++                        Console.WriteLine($"Mounted skin was already processed: {Path.GetFileName(archivePath)}");
++                        continue;
++                    }
++
++                    // ImportTask consumes its input. Always import a temporary copy so
++                    // read-only host mounts remain intact.
++                    string importPath = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.osk");
++                    try
++                    {
++                        File.Copy(archivePath, importPath, true);
++                        var imported = SkinManager.Import(new osu.Game.Database.ImportTask(importPath)).GetResultSafely();
++                        Console.WriteLine(imported != null
++                            ? $"Imported mounted skin: {imported.Value.Name}"
++                            : $"Mounted skin was already imported or unchanged: {Path.GetFileName(archivePath)}");
++                        File.WriteAllText(markerPath, Path.GetFileName(archivePath));
++                    }
++                    finally
++                    {
++                        if (File.Exists(importPath))
++                            File.Delete(importPath);
++                    }
++                }
++                catch (Exception ex)
++                {
++                    Console.WriteLine($"Failed to import mounted skin {Path.GetFileName(archivePath)}: {ex.Message}");
++                }
++            }
++        }
++
++        private bool mainMenuTriggered = false;
++        private bool songSelectTriggered = false;
++        private bool playerTriggered = false;
++        private bool exitScheduled = false;
++
++        protected override void Update()
++        {
++            base.Update();
++
++            if (!mainMenuTriggered && ScreenStack?.CurrentScreen is osu.Game.Screens.Menu.MainMenu mainMenu)
++            {
++                if (mainMenu.IsLoaded)
++                {
++                    mainMenuTriggered = true;
++                    var newSongSelect = new osu.Game.Screens.Select.SoloSongSelect();
++                    mainMenu.Push(newSongSelect);
++                }
++            }
++
++            if (mainMenuTriggered && !songSelectTriggered && ScreenStack?.CurrentScreen is osu.Game.Screens.Select.SoloSongSelect songSelect)
++            {
++                if (songSelect.IsLoaded)
++                {
++                    songSelectTriggered = true;
++                    if (this.targetBeatmap != null)
++                    {
++                        Beatmap.Value = this.targetBeatmap;
++
++                        var selectedRuleset = RulesetStore.GetRuleset(this.renderRuleset) ?? RulesetStore.GetRuleset(3) ?? throw new InvalidOperationException("No playable ruleset is available.");
++                        Ruleset.Value = selectedRuleset;
++                        SelectedMods.Value = createRenderMods(selectedRuleset.CreateInstance());
++
++                        if (this.renderRuleset == 3)
++                        {
++                            var configCache = Dependencies.Get<osu.Game.Rulesets.IRulesetConfigCache>();
++                            var maniaConfig = configCache.GetConfigFor(Ruleset.Value.CreateInstance()) as osu.Game.Rulesets.Mania.Configuration.ManiaRulesetConfigManager;
++                            double scrollSpeed = Math.Clamp(this.renderSpeed, 1, 40);
++                            maniaConfig?.SetValue(osu.Game.Rulesets.Mania.Configuration.ManiaRulesetSetting.ScrollSpeed, scrollSpeed);
++                            Console.WriteLine($"RENDER_SCROLL_SPEED: {scrollSpeed:0.##}");
++                        }
++
++                        var loader = new RenderPlayerLoader(() => new osu.Game.Screens.Play.ReplayPlayer((beatmap, mods) => osu.Game.Rulesets.Mods.ModExtensions.CreateScoreFromReplayData(mods.OfType<ICreateReplayData>().First(), beatmap, mods), new osu.Game.Screens.Play.PlayerConfiguration
++                        {
++                            AllowPause = false,
++                            AllowRestart = false,
++                            AllowSkipping = false,
++                            AutomaticallySkipIntro = true
++                        }));
++
++                        songSelect.Push(loader);
++                    }
++                }
++            }
++
++            if (songSelectTriggered && !playerTriggered && ScreenStack?.CurrentScreen is osu.Game.Screens.Play.Player player)
++            {
++                if (player.IsLoaded && player.IsCurrentScreen())
++                {
++                    double requestedStart = renderClipDuration > 0 ? renderClipStart : 0;
++                    if (!File.Exists(recorderReadyFile))
++                    {
++                        // Keep gameplay pinned at the requested start until ffmpeg is
++                        // actually accepting frames. Map import/loading time therefore
++                        // never leaks into the delivered preview.
++                        player.Seek(requestedStart * 1000);
++                        if (!waitingForRecorderMessageWritten)
++                        {
++                            waitingForRecorderMessageWritten = true;
++                            Console.WriteLine("WAITING_FOR_RECORDER");
++                        }
++                        return;
++                    }
++
++                    playerTriggered = true;
++                    if (renderClipDuration > 0)
++                    {
++                        player.Seek(renderClipStart * 1000);
++                        double playbackRate = getRequestedPlaybackRate();
++                        double wallDuration = renderClipDuration / playbackRate;
++                        exitScheduled = true;
++                        Console.WriteLine($"RENDER_CLIP: start={renderClipStart:0.###}s duration={renderClipDuration:0.###}s rate={playbackRate:0.##}x");
++                        Scheduler.AddDelayed(() => Host.Exit(), wallDuration * 1000);
++                    }
++                }
++            }
++
++            if (playerTriggered && !exitScheduled &&
++                ScreenStack?.CurrentScreen is osu.Game.Screens.Ranking.ResultsScreen resultsScreen &&
++                resultsScreen.IsLoaded)
++            {
++                exitScheduled = true;
++                Console.WriteLine("RENDER_RESULTS_READY: holding for 3 seconds.");
++                Scheduler.AddDelayed(() =>
++                {
++                    Console.WriteLine("RENDER_RESULTS_HOLD_COMPLETE");
++                    Host.Exit();
++                }, 3000);
++            }
++            else if (playerTriggered && !exitScheduled &&
++                     !(ScreenStack?.CurrentScreen is osu.Game.Screens.Play.Player) &&
++                     !(ScreenStack?.CurrentScreen is osu.Game.Screens.Ranking.ResultsScreen))
++            {
++                // An abnormal exit or a failed play may never create a results
++                // screen. Preserve the old fail-safe instead of recording forever.
++                exitScheduled = true;
++                Schedule(() => Host.Exit());
++            }
++        }
++
++        private Mod[] createRenderMods(Ruleset ruleset)
++        {
++            var autoplay = ruleset.GetAutoplayMod()
++                           ?? throw new InvalidOperationException($"Ruleset {ruleset.ShortName} does not provide an autoplay mod.");
++            var selected = new List<Mod> { autoplay };
++
++            foreach ((string acronym, double? rate) in parseRenderModSpecs(renderMods))
++            {
++                // AT is always present because replay generation depends on it.
++                if (acronym.Equals("AT", StringComparison.OrdinalIgnoreCase))
++                    continue;
++
++                Mod? candidate = ruleset.CreateModFromAcronym(acronym);
++
++                if (candidate == null)
++                {
++                    Console.WriteLine($"Skipping unknown mod: {acronym}");
++                    continue;
++                }
++
++                if (rate.HasValue)
++                {
++                    if (candidate is ModDoubleTime doubleTime && rate.Value is >= 1.01 and <= 2.00)
++                        doubleTime.SpeedChange.Value = rate.Value;
++                    else if (candidate is ModHalfTime halfTime && rate.Value is >= 0.50 and <= 0.99)
++                        halfTime.SpeedChange.Value = rate.Value;
++                    else
++                    {
++                        Console.WriteLine($"Skipping invalid custom rate: {acronym}={rate.Value:0.##}");
++                        continue;
++                    }
++                }
++
++                if (!ModUtils.CheckCompatibleSet(selected.Append(candidate)))
++                {
++                    Console.WriteLine($"Skipping mod incompatible with AT or another selected mod: {acronym}");
++                    continue;
++                }
++
++                selected.Add(candidate);
++            }
++
++            Console.WriteLine($"RENDER_MODS: {string.Join(',', selected.Select(formatMod))}");
++            return selected.ToArray();
++        }
++
++        private static string formatMod(Mod mod) => mod switch
++        {
++            ModDoubleTime dt when !dt.SpeedChange.IsDefault => $"DT={dt.SpeedChange.Value:0.##}",
++            ModHalfTime ht when !ht.SpeedChange.IsDefault => $"HT={ht.SpeedChange.Value:0.##}",
++            _ => mod.Acronym,
++        };
++
++        private double getRequestedPlaybackRate()
++        {
++            foreach ((string acronym, double? rate) in parseRenderModSpecs(renderMods))
++            {
++                if (acronym.Equals("DT", StringComparison.OrdinalIgnoreCase)) return rate ?? 1.5;
++                if (acronym.Equals("HT", StringComparison.OrdinalIgnoreCase)) return rate ?? 0.75;
++            }
++            return 1;
++        }
++
++        private static IEnumerable<(string acronym, double? rate)> parseRenderModSpecs(string value)
++        {
++            if (string.IsNullOrWhiteSpace(value))
++                yield break;
++
++            var allowed = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "EZ", "HR", "HD", "FL", "DT", "HT" };
++
++            foreach (string chunk in value.ToUpperInvariant().Split(new[] { ',', '+', ';', ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries))
++            {
++                int equalsSeparator = chunk.IndexOf('=');
++                int colonSeparator = chunk.IndexOf(':');
++                int separator = equalsSeparator < 0
++                    ? colonSeparator
++                    : colonSeparator < 0 ? equalsSeparator : Math.Min(equalsSeparator, colonSeparator);
++                if (separator >= 0)
++                {
++                    string acronym = chunk[..separator];
++                    string rawRate = chunk[(separator + 1)..];
++
++                    if (allowed.Contains(acronym)
++                        && double.TryParse(rawRate, NumberStyles.Float, CultureInfo.InvariantCulture, out double rate))
++                        yield return (acronym, rate);
++                    else
++                        Console.WriteLine($"Skipping malformed mod setting: {chunk}");
++
++                    continue;
++                }
++
++                for (int offset = 0; offset < chunk.Length; offset += 2)
++                {
++                    if (offset + 2 > chunk.Length)
++                    {
++                        Console.WriteLine($"Skipping malformed mod chunk: {chunk}");
++                        break;
++                    }
++
++                    string acronym = chunk.Substring(offset, 2);
++                    if (allowed.Contains(acronym))
++                        yield return (acronym, null);
++                    else
++                        Console.WriteLine($"Skipping unsupported mod: {acronym}");
++                }
++            }
++        }
++    }
++}
+diff --git a/osu.Desktop/OsuGameDesktop.cs b/osu.Desktop/OsuGameDesktop.cs
+index ee14a16806..588d2c6e34 100644
+--- a/osu.Desktop/OsuGameDesktop.cs
++++ b/osu.Desktop/OsuGameDesktop.cs
+@@ -147,7 +147,8 @@ protected override void LoadComplete()
+                     break;
+             }
+
+-            LoadComponentAsync(new ElevatedPrivilegesChecker(), Add);
++            if (Environment.GetEnvironmentVariable("OSU_SUPPRESS_ELEVATED_WARNING") != "1")
++                LoadComponentAsync(new ElevatedPrivilegesChecker(), Add);
+
+             osuSchemeLinkIPCChannel = new OsuSchemeLinkIPCChannel(Host, this);
+             archiveImportIPCChannel = new ArchiveImportIPCChannel(Host, this);
+diff --git a/osu.Desktop/Program.cs b/osu.Desktop/Program.cs
+index 354f62adea..5dc0f64d52 100644
+--- a/osu.Desktop/Program.cs
++++ b/osu.Desktop/Program.cs
+@@ -76,6 +76,18 @@ public static void Main(string[] args)
+
+             string gameName = base_game_name;
+             bool tournamentClient = false;
++            bool renderMode = false;
++            string renderBeatmap = string.Empty;
++            string renderSkin = string.Empty;
++            string renderDifficulty = string.Empty;
++            string renderMods = string.Empty;
++            int renderRuleset = 3;
++            int renderDifficultyIndex = 0;
++            double renderClipStart = 0;
++            double renderClipDuration = 0;
++            bool inspectDifficulties = false;
++            double renderSpeed = 28.0;
++            bool listBeatmaps = false;
+
+             foreach (string arg in args)
+             {
+@@ -102,6 +114,84 @@ public static void Main(string[] args)
+                 }
+             }
+
++            for (int i = 0; i < args.Length; i++)
++            {
++                string arg = args[i];
++
++                if (arg == "--render" && i + 1 < args.Length)
++                {
++                    renderMode = true;
++                    renderBeatmap = args[++i];
++                }
++                else if (arg.StartsWith("--render=", StringComparison.Ordinal))
++                {
++                    renderMode = true;
++                    renderBeatmap = arg[9..];
++                }
++                else if (arg == "--skin" && i + 1 < args.Length)
++                {
++                    renderSkin = args[++i];
++                }
++                else if (arg.StartsWith("--skin=", StringComparison.Ordinal))
++                {
++                    renderSkin = arg[7..];
++                }
++                else if (arg == "--difficulty" && i + 1 < args.Length)
++                {
++                    renderDifficulty = args[++i];
++                }
++                else if (arg.StartsWith("--difficulty=", StringComparison.Ordinal))
++                {
++                    renderDifficulty = arg[13..];
++                }
++                else if (arg == "--difficulty-index" && i + 1 < args.Length)
++                {
++                    int.TryParse(args[++i], out renderDifficultyIndex);
++                }
++                else if (arg == "--clip-start" && i + 1 < args.Length)
++                {
++                    double.TryParse(args[++i], out renderClipStart);
++                }
++                else if (arg == "--clip-duration" && i + 1 < args.Length)
++                {
++                    double.TryParse(args[++i], out renderClipDuration);
++                }
++                else if (arg == "--inspect-difficulties")
++                {
++                    inspectDifficulties = true;
++                    renderMode = true;
++                }
++                else if (arg == "--mods" && i + 1 < args.Length)
++                {
++                    renderMods = args[++i];
++                }
++                else if (arg.StartsWith("--mods=", StringComparison.Ordinal))
++                {
++                    renderMods = arg[7..];
++                }
++                else if (arg == "--ruleset" && i + 1 < args.Length)
++                {
++                    int.TryParse(args[++i], out renderRuleset);
++                }
++                else if (arg.StartsWith("--ruleset=", StringComparison.Ordinal))
++                {
++                    int.TryParse(arg[10..], out renderRuleset);
++                }
++                else if (arg == "--speed" && i + 1 < args.Length)
++                {
++                    double.TryParse(args[++i], out renderSpeed);
++                }
++                else if (arg.StartsWith("--speed=", StringComparison.Ordinal))
++                {
++                    double.TryParse(arg[8..], out renderSpeed);
++                }
++                else if (arg == "--list-beatmaps")
++                {
++                    listBeatmaps = true;
++                    renderMode = true;
++                }
++            }
++
+             var hostOptions = new HostOptions
+             {
+                 IPCPipeName = !tournamentClient ? OsuGame.IPC_PIPE_NAME : null,
+@@ -139,6 +229,8 @@ public static void Main(string[] args)
+
+                 if (tournamentClient)
+                     host.Run(new TournamentGame());
++                else if (renderMode)
++                    host.Run(new BeatmapRenderGame(renderBeatmap, renderDifficulty, renderSkin, renderMods, renderRuleset, renderSpeed, renderDifficultyIndex, renderClipStart, renderClipDuration, inspectDifficulties, listBeatmaps));
+                 else
+                 {
+                     host.Run(new OsuGameDesktop(args)
+diff --git a/record_headless.sh b/record_headless.sh
+new file mode 100755
+index 0000000000..e667fde58b
+--- /dev/null
++++ b/record_headless.sh
+@@ -0,0 +1,313 @@
++#!/bin/bash
++set -u
++
++export OSU_SUPPRESS_ELEVATED_WARNING=1
++
++if [ -z "${1:-}" ]; then
++    echo "Usage: ./record_headless.sh <path_to_osz_file_or_beatmap_name> [difficulty_name] [--speed <speed>] [--ruleset <ruleset>] [--mods <acronyms>] [--resolution 720p|1080p] [--fps 30|60]"
++    exit 1
++fi
++
++BEATMAP_ARG="$1"
++EXTRA_ARGS=()
++HAS_DIFFICULTY=0
++DISPLAY_SERVER_PID=""
++OSU_PID=""
++FFMPEG_PID=""
++MODULE_ID=""
++GPU_ACTIVE=0
++OUTPUT_RESOLUTION=720p
++OUTPUT_FPS=60
++RECORDER_READY_FILE=/tmp/osu-recorder-ready
++RAW_OUTPUT=output_headless.raw.mp4
++FINAL_OUTPUT=output_headless.mp4
++
++shift
++while [[ $# -gt 0 ]]; do
++    case $1 in
++        --speed|--ruleset|--skin|--mods|--difficulty-index|--clip-start|--clip-duration)
++            EXTRA_ARGS+=("$1" "$2")
++            shift 2
++            ;;
++        --resolution)
++            OUTPUT_RESOLUTION="${2,,}"
++            shift 2
++            ;;
++        --fps)
++            OUTPUT_FPS="$2"
++            shift 2
++            ;;
++        *)
++            if [ "$HAS_DIFFICULTY" -eq 0 ]; then
++                EXTRA_ARGS+=(--difficulty "$1")
++                HAS_DIFFICULTY=1
++            fi
++            shift
++            ;;
++    esac
++done
++
++case "$OUTPUT_RESOLUTION" in
++    720p)
++        OUTPUT_WIDTH=1280
++        OUTPUT_HEIGHT=720
++        ;;
++    1080p)
++        OUTPUT_WIDTH=1920
++        OUTPUT_HEIGHT=1080
++        ;;
++    *)
++        echo "Unsupported resolution: $OUTPUT_RESOLUTION (use 720p or 1080p)"
++        exit 2
++        ;;
++esac
++
++case "$OUTPUT_FPS" in
++    30|60) ;;
++    *)
++        echo "Unsupported frame rate: $OUTPUT_FPS (use 30 or 60; maximum 60)"
++        exit 2
++        ;;
++esac
++
++H264_PROFILE=main
++case "${OUTPUT_RESOLUTION}:${OUTPUT_FPS}" in
++    720p:30) H264_LEVEL=3.1 ;;
++    720p:60) H264_LEVEL=3.2 ;;
++    1080p:30) H264_LEVEL=4.0 ;;
++    1080p:60) H264_LEVEL=4.2 ;;
++esac
++
++GOP_SIZE=$((OUTPUT_FPS * 2))
++
++# The interactive noVNC client and the renderer share one persistent lazer
++# database. Never allow two osu! processes to write it at the same time.
++exec 9>/tmp/osu-client.lock
++if ! flock -n 9; then
++    echo "Interactive osu! is currently open in noVNC; close it before rendering."
++    exit 3
++fi
++
++cleanup() {
++    echo "Cleaning up..."
++    rm -f "$RECORDER_READY_FILE"
++    [ -n "$FFMPEG_PID" ] && kill -INT "$FFMPEG_PID" 2>/dev/null || true
++    [ -n "$OSU_PID" ] && kill "$OSU_PID" 2>/dev/null || true
++    [ -n "$DISPLAY_SERVER_PID" ] && kill "$DISPLAY_SERVER_PID" 2>/dev/null || true
++    [ -n "${ORIGINAL_SINK:-}" ] && pactl set-default-sink "$ORIGINAL_SINK" 2>/dev/null || true
++    [ -n "$MODULE_ID" ] && pactl unload-module "$MODULE_ID" 2>/dev/null || true
++    wait 2>/dev/null || true
++}
++trap cleanup EXIT INT TERM
++
++wait_for_display() {
++    for _ in $(seq 1 40); do
++        DISPLAY=:99 xdpyinfo >/dev/null 2>&1 && return 0
++        sleep 0.25
++    done
++    return 1
++}
++
++start_display() {
++    if nvidia-smi -L >/dev/null 2>&1; then
++        PCI_BUS=$(nvidia-smi --query-gpu=pci.bus_id --format=csv,noheader | head -n 1)
++        BUS_ID=$(echo "$PCI_BUS" | sed -E 's/^[0-9A-Fa-f]{4,8}:([0-9A-Fa-f]{2}):([0-9A-Fa-f]{2})\.([0-9])$/PCI:\1:\2:\3/' | sed -E 's/PCI:0*([0-9A-Fa-f]+):0*([0-9A-Fa-f]+):/PCI:\1:\2:/')
++        sed "s/@BUS_ID@/$BUS_ID/" /app/xorg-nvidia-headless.conf > /tmp/xorg-nvidia.conf
++        Xorg :99 -noreset -nolisten tcp -ac -novtswitch -sharevts \
++            -config /tmp/xorg-nvidia.conf -logfile /tmp/Xorg.99.log > /tmp/Xorg.stdout.log 2>&1 &
++        DISPLAY_SERVER_PID=$!
++        if wait_for_display; then
++            GPU_ACTIVE=1
++            echo "NVIDIA Xorg is ready on display :99."
++            return
++        fi
++
++        echo "NVIDIA Xorg failed; falling back to Xvfb."
++        cat /tmp/Xorg.99.log 2>/dev/null || true
++        kill "$DISPLAY_SERVER_PID" 2>/dev/null || true
++        wait "$DISPLAY_SERVER_PID" 2>/dev/null || true
++    fi
++
++    Xvfb :99 -screen 0 1920x1080x24 > /tmp/Xvfb.99.log 2>&1 &
++    DISPLAY_SERVER_PID=$!
++    wait_for_display || {
++        echo "Unable to start a display server."
++        exit 1
++    }
++}
++
++set_ini_value() {
++    local file="$1"
++    local key="$2"
++    local value="$3"
++    mkdir -p "$(dirname "$file")"
++    touch "$file"
++    if grep -q "^${key} =" "$file"; then
++        sed -i "s/^${key} =.*/${key} = ${value}/" "$file"
++    else
++        printf '%s = %s\n' "$key" "$value" >> "$file"
++    fi
++}
++
++start_display
++
++FRAMEWORK_CONFIG=/root/.local/share/osu-development/framework.ini
++GAME_CONFIG=/root/.local/share/osu-development/game.dev.ini
++set_ini_value "$FRAMEWORK_CONFIG" FrameSync Unlimited
++set_ini_value "$FRAMEWORK_CONFIG" Renderer Automatic
++set_ini_value "$GAME_CONFIG" PreferNoVideo True
++set_ini_value "$GAME_CONFIG" ShowStoryboard False
++
++rm -f "$RECORDER_READY_FILE" "$RAW_OUTPUT" "$FINAL_OUTPUT" avsync.log
++
++MODULE_ID=$(pactl load-module module-null-sink sink_name=osu_headless sink_properties=device.description=osu_headless)
++ORIGINAL_SINK=$(pactl get-default-sink)
++pactl set-default-sink osu_headless
++
++export PULSE_SINK=osu_headless
++export DISPLAY=:99
++export SDL_VIDEODRIVER=x11
++export WAYLAND_DISPLAY=""
++
++echo "Starting osu!..."
++: > osu.log
++dotnet /app/osu/osu!.dll \
++    --render "$BEATMAP_ARG" "${EXTRA_ARGS[@]}" > osu.log 2>&1 &
++OSU_PID=$!
++
++echo "Waiting for osu! to reach the recorder gate..."
++while ! grep -q "WAITING_FOR_RECORDER" osu.log 2>/dev/null; do
++    sleep 0.1
++    if ! kill -0 "$OSU_PID" 2>/dev/null; then
++        echo "osu! exited before reaching the recorder gate!"
++        tail -n 120 osu.log
++        exit 1
++    fi
++done
++
++if [ "$GPU_ACTIVE" -eq 1 ] && ffmpeg -hide_banner -encoders 2>/dev/null | grep -q h264_nvenc; then
++    VIDEO_ENCODER=(-c:v h264_nvenc -preset p5 -tune hq -cq 25 -b:v 0)
++    echo "Starting ffmpeg with NVIDIA NVENC..."
++else
++    VIDEO_ENCODER=(-c:v libx264 -preset veryfast -crf 25)
++    echo "Starting ffmpeg with CPU fallback..."
++fi
++
++echo "Recording ${OUTPUT_WIDTH}x${OUTPUT_HEIGHT} at ${OUTPUT_FPS}fps (H.264 ${H264_PROFILE}@L${H264_LEVEL}, AAC-LC 128k)."
++
++ffmpeg -nostdin -y \
++    -thread_queue_size 1024 -analyzeduration 0 -probesize 32 \
++    -use_wallclock_as_timestamps 1 -f pulse -fragment_size 1024 \
++    -sample_rate 48000 -channels 2 -i osu_headless.monitor \
++    -thread_queue_size 1024 -analyzeduration 0 -probesize 32 \
++    -use_wallclock_as_timestamps 1 -f x11grab -draw_mouse 0 \
++    -video_size 1920x1080 -framerate "$OUTPUT_FPS" -i :99.0 \
++    -vf "scale=${OUTPUT_WIDTH}:${OUTPUT_HEIGHT}:flags=lanczos" \
++    -af "aresample=async=1:min_hard_comp=0.100" \
++    "${VIDEO_ENCODER[@]}" -profile:v "$H264_PROFILE" -level:v "$H264_LEVEL" -tag:v avc1 \
++    -g "$GOP_SIZE" -vsync cfr -r "$OUTPUT_FPS" -pix_fmt yuv420p \
++    -c:a aac -profile:a aac_low -b:a 128k -ar 48000 -ac 2 \
++    "$RAW_OUTPUT" > ffmpeg.log 2>&1 &
++FFMPEG_PID=$!
++
++RECORDER_STARTED=0
++for _ in $(seq 1 150); do
++    if grep -q "frame=" ffmpeg.log 2>/dev/null; then
++        RECORDER_STARTED=1
++        break
++    fi
++    if ! kill -0 "$FFMPEG_PID" 2>/dev/null; then
++        echo "ffmpeg exited before the recorder became ready!"
++        tail -n 120 ffmpeg.log
++        exit 1
++    fi
++    sleep 0.1
++done
++
++if [ "$RECORDER_STARTED" -ne 1 ]; then
++    echo "Timed out waiting for ffmpeg to become ready."
++    tail -n 120 ffmpeg.log
++    exit 1
++fi
++
++touch "$RECORDER_READY_FILE"
++echo "Recorder is ready; gameplay released."
++
++wait "$OSU_PID"
++OSU_STATUS=$?
++OSU_PID=""
++echo "osu! finished with status $OSU_STATUS."
++
++kill -INT "$FFMPEG_PID" 2>/dev/null || true
++wait "$FFMPEG_PID"
++FFMPEG_STATUS=$?
++FFMPEG_PID=""
++echo "ffmpeg finished with status $FFMPEG_STATUS."
++
++if [ "$OSU_STATUS" -ne 0 ]; then
++    exit 1
++fi
++
++# FFmpeg 4.4 exits with 255 after SIGINT even though it has flushed the MP4,
++# moved the moov atom and logged "Exiting normally, received signal 2".
++if [ "$FFMPEG_STATUS" -ne 0 ] && [ "$FFMPEG_STATUS" -ne 255 ]; then
++    exit 1
++fi
++
++AUDIO_INPUT_START=$(sed -n '/Input #0, pulse/,/Stream #0:0/p' ffmpeg.log \
++    | sed -n 's/.*start: \([0-9][0-9.]*\),.*/\1/p' | head -n 1)
++VIDEO_INPUT_START=$(sed -n '/Input #1, x11grab/,/Stream #1:0/p' ffmpeg.log \
++    | sed -n 's/.*start: \([0-9][0-9.]*\),.*/\1/p' | head -n 1)
++
++if [ -z "$AUDIO_INPUT_START" ] || [ -z "$VIDEO_INPUT_START" ]; then
++    echo "Unable to read audio/video capture start timestamps."
++    exit 1
++fi
++
++SYNC_OFFSET=$(awk -v audio="$AUDIO_INPUT_START" -v video="$VIDEO_INPUT_START" \
++    'BEGIN { printf "%.6f", video - audio }')
++
++if ! awk -v offset="$SYNC_OFFSET" 'BEGIN { exit !(offset >= 0 && offset < 5) }'; then
++    echo "Invalid audio/video capture offset: $SYNC_OFFSET seconds."
++    exit 1
++fi
++
++echo "Correcting measured audio delay: ${SYNC_OFFSET}s."
++RAW_VIDEO_DURATION=$(ffprobe -v error -select_streams v:0 -show_entries stream=duration \
++    -of default=noprint_wrappers=1:nokey=1 "$RAW_OUTPUT")
++
++if ! awk -v duration="$RAW_VIDEO_DURATION" 'BEGIN { exit !(duration > 0) }'; then
++    echo "Unable to read the captured video duration."
++    exit 1
++fi
++
++ffmpeg -nostdin -y -i "$RAW_OUTPUT" \
++    -filter_complex "[0:a]atrim=start=${SYNC_OFFSET},asetpts=PTS-STARTPTS,aresample=48000:async=1:first_pts=0,apad=whole_dur=${RAW_VIDEO_DURATION},atrim=duration=${RAW_VIDEO_DURATION}[a]" \
++    -map 0:v:0 -map "[a]" -c:v copy \
++    -c:a aac -profile:a aac_low -b:a 128k -ar 48000 -ac 2 \
++    -movflags +faststart "$FINAL_OUTPUT" > avsync.log 2>&1 || {
++        tail -n 120 avsync.log
++        exit 1
++    }
++
++VIDEO_DURATION=$(ffprobe -v error -select_streams v:0 -show_entries stream=duration \
++    -of default=noprint_wrappers=1:nokey=1 "$FINAL_OUTPUT")
++AUDIO_DURATION=$(ffprobe -v error -select_streams a:0 -show_entries stream=duration \
++    -of default=noprint_wrappers=1:nokey=1 "$FINAL_OUTPUT")
++SYNC_DURATION_DELTA=$(awk -v video="$VIDEO_DURATION" -v audio="$AUDIO_DURATION" \
++    'BEGIN { delta = video - audio; if (delta < 0) delta = -delta; printf "%.6f", delta }')
++
++if ! awk -v delta="$SYNC_DURATION_DELTA" 'BEGIN { exit !(delta <= 0.100) }'; then
++    echo "Corrected audio/video duration mismatch is too large: ${SYNC_DURATION_DELTA}s."
++    exit 1
++fi
++
++rm -f "$RAW_OUTPUT" "$RECORDER_READY_FILE"
++echo "A/V sync verified: offset=${SYNC_OFFSET}s duration_delta=${SYNC_DURATION_DELTA}s."
++
++if ! ffprobe -v error -show_entries format=duration \
++    -of default=noprint_wrappers=1:nokey=1 "$FINAL_OUTPUT" >/dev/null 2>&1; then
++    exit 1
++fi
++
++echo "Done! Saved to $FINAL_OUTPUT"
+--
+2.55.0

@@ -1,0 +1,8 @@
+services:
+  osu-previewer:
+    environment:
+      NVIDIA_DRIVER_CAPABILITIES: graphics,video,utility,display
+    devices:
+      - nvidia.com/gpu=all
+    security_opt:
+      - label=disable

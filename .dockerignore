@@ -1,0 +1,14 @@
+.git
+.github
+gui/node_modules
+**/__pycache__
+*.pyc
+*.pyo
+*.osk
+*.osz
+*.mp4
+*.realm*
+*.db
+*.log
+osu-data
+custom-skins
